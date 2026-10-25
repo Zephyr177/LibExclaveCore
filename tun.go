@@ -465,9 +465,11 @@ func (t *Tun2ray) newPacket(queue *writeQueue, source v2rayNet.Destination, dest
 		if initialUID != nil {
 			uid = *initialUID
 		} else {
-			uid, err = t.uidDumper.DumpUid(unix.IPPROTO_UDP, source.Address.IP().String(), int32(source.Port), destination.Address.IP().String(), int32(destination.Port))
+			dumpedUID, err := t.uidDumper.DumpUid(unix.IPPROTO_UDP, source.Address.IP().String(), int32(source.Port), destination.Address.IP().String(), int32(destination.Port))
 			if err != nil {
 				uid = -1
+			} else {
+				uid = dumpedUID
 			}
 		}
 		ib.UID = &uid
