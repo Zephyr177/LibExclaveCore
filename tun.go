@@ -58,7 +58,10 @@ type Tun2ray struct {
 
 	dumpUID      bool
 	trafficStats bool
-	pcap         bool
+	uidDumper    inbound.UidDumper
+	selfUID      int32
+
+	pcap bool
 
 	udpTableMu sync.Mutex
 	udpTable   map[string]*writeQueue
@@ -70,6 +73,8 @@ type Tun2ray struct {
 	connections     list.List
 
 	protectServer io.Closer
+
+	blockedUIDs map[int32]struct{}
 }
 
 type TunConfig struct {
@@ -95,6 +100,22 @@ type TunConfig struct {
 	DiscardICMP         bool
 
 	DiscardIPv6BasedOnNetwork bool
+
+	BlockedUIDs *BlockedUIDList
+}
+
+type BlockedUIDList struct {
+	blockUIDs map[int32]struct{}
+}
+
+func NewBlockedUIDList() *BlockedUIDList {
+	return &BlockedUIDList{
+		blockUIDs: map[int32]struct{}{},
+	}
+}
+
+func (l *BlockedUIDList) Add(uid int32) {
+	l.blockUIDs[uid] = struct{}{}
 }
 
 func NewTun2ray(config *TunConfig) (*Tun2ray, error) {
@@ -119,6 +140,19 @@ func NewTun2ray(config *TunConfig) (*Tun2ray, error) {
 		t.dns6 = netip.MustParseAddr(config.Dns6)
 	}
 
+	var err error
+	if config.DumpUID || config.TrafficStats || config.BlockedUIDs != nil {
+		t.uidDumper, err = inbound.GetUidDumper()
+		if err != nil {
+			return nil, err
+		}
+		t.selfUID = int32(os.Getuid())
+	}
+
+	if config.BlockedUIDs != nil {
+		t.blockedUIDs = config.BlockedUIDs.blockUIDs
+	}
+
 	discardIPv6Func := (func() bool)(nil)
 	if config.DiscardIPv6BasedOnNetwork {
 		discardIPv6Func = func() bool {
@@ -126,7 +160,6 @@ func NewTun2ray(config *TunConfig) (*Tun2ray, error) {
 		}
 	}
 
-	var err error
 	switch config.Implementation {
 	case common.TunImplementationGVisor:
 		if config.PCap {
@@ -143,7 +176,6 @@ func NewTun2ray(config *TunConfig) (*Tun2ray, error) {
 
 		t.dev, err = newMipsTun(config, t, discardIPv6Func)
 	}
-
 	if err != nil {
 		return nil, err
 	}
@@ -204,25 +236,33 @@ func (t *Tun2ray) NewConnection(source v2rayNet.Destination, destination v2rayNe
 	ctx = session.ContextWithInbound(ctx, ib)
 	ctx = session.ContextWithID(ctx, session.NewID())
 
-	uid := int32(-1)
-	self := false
-	hasUID := false
-	uidDumper, _ := inbound.GetUidDumper()
-	if uidDumper != nil && (t.dumpUID || t.trafficStats) {
-		var err error
-		uid, err = uidDumper.DumpUid(unix.IPPROTO_TCP, source.Address.IP().String(), int32(source.Port), destination.Address.IP().String(), int32(destination.Port))
-		if err == nil {
-			self = int(uid) == os.Getuid()
-			if !self {
-				if packageName, _ := uidDumper.GetPackageName(int32(uid)); len(packageName) == 0 {
-					newError("[TCP (", uid, ")] ", source.NetAddr(), " ==> ", destination.NetAddr()).AtInfo().WriteToLog(errors.ExportIDToError(ctx))
+	var uid int32
+	if t.dumpUID || t.trafficStats || t.blockedUIDs != nil {
+		u, err := t.uidDumper.DumpUid(unix.IPPROTO_TCP, source.Address.IP().String(), int32(source.Port), destination.Address.IP().String(), int32(destination.Port))
+		if err != nil {
+			u = -1
+		}
+		ib.UID = &u
+		uid = u
+		packageName, _ := t.uidDumper.GetPackageName(u)
+		if t.blockedUIDs != nil {
+			if _, ok := t.blockedUIDs[u]; ok {
+				conn.Close()
+				if len(packageName) == 0 {
+					newError("blocked TCP from ", source.NetAddr(), " to ", destination.NetAddr(), " by ", u).AtInfo().WriteToLog()
 				} else {
-					newError("[TCP (", uid, "/", packageName, ")] ", source.NetAddr(), " ==> ", destination.NetAddr()).AtInfo().WriteToLog(errors.ExportIDToError(ctx))
+					newError("blocked TCP from ", source.NetAddr(), " to ", destination.NetAddr(), " by ", packageName, " (", u, ")").AtInfo().WriteToLog()
 				}
+				return
 			}
 		}
-		ib.UID = &uid
-		hasUID = true
+		if u != t.selfUID {
+			if len(packageName) == 0 {
+				newError("[TCP (", u, ")] ", source.NetAddr(), " ==> ", destination.NetAddr()).AtInfo().WriteToLog(errors.ExportIDToError(ctx))
+			} else {
+				newError("[TCP (", u, "/", packageName, ")] ", source.NetAddr(), " ==> ", destination.NetAddr()).AtInfo().WriteToLog(errors.ExportIDToError(ctx))
+			}
+		}
 	}
 
 	if !isDns && (t.sniffing || t.fakedns) {
@@ -242,8 +282,8 @@ func (t *Tun2ray) NewConnection(source v2rayNet.Destination, destination v2rayNe
 		})
 	}
 
-	var stats *appStats
-	if hasUID && t.trafficStats && !self {
+	if t.trafficStats && uid != t.selfUID {
+		var stats *appStats
 		if iStats, exists := t.appStats.Load(uid); exists {
 			stats = iStats.(*appStats)
 		} else {
@@ -325,9 +365,29 @@ type packet struct {
 type writeQueue struct {
 	packets chan *packet
 	closed  chan struct{}
+	senders sync.WaitGroup
 }
 
 func (t *Tun2ray) NewPacket(source v2rayNet.Destination, destination v2rayNet.Destination, data *buf.Buffer, writeBack func([]byte, *net.UDPAddr) (int, error)) {
+	var initialUID *int32
+	if t.blockedUIDs != nil {
+		uid, err := t.uidDumper.DumpUid(unix.IPPROTO_UDP, source.Address.IP().String(), int32(source.Port), destination.Address.IP().String(), int32(destination.Port))
+		if err != nil {
+			uid = -1
+		}
+		if _, ok := t.blockedUIDs[uid]; ok {
+			data.Release()
+			packageName, _ := t.uidDumper.GetPackageName(uid)
+			if len(packageName) == 0 {
+				newError("blocked UDP from ", source.NetAddr(), " to ", destination.NetAddr(), " by ", uid).AtInfo().WriteToLog()
+			} else {
+				newError("blocked UDP from ", source.NetAddr(), " to ", destination.NetAddr(), " by ", packageName, " (", uid, ")").AtInfo().WriteToLog()
+			}
+			return
+		}
+		initialUID = &uid
+	}
+
 	natKey := source.NetAddr()
 
 	t.udpTableMu.Lock()
@@ -338,8 +398,9 @@ func (t *Tun2ray) NewPacket(source v2rayNet.Destination, destination v2rayNet.De
 			closed:  make(chan struct{}),
 		}
 		t.udpTable[natKey] = queue
-		go t.newPacket(queue, source, destination, writeBack)
+		go t.newPacket(queue, source, destination, writeBack, initialUID)
 	}
+	queue.senders.Add(1)
 	t.udpTableMu.Unlock()
 
 	select {
@@ -350,9 +411,29 @@ func (t *Tun2ray) NewPacket(source v2rayNet.Destination, destination v2rayNet.De
 		destination: destination,
 	}:
 	}
+	queue.senders.Done()
 }
 
-func (t *Tun2ray) newPacket(queue *writeQueue, source v2rayNet.Destination, destination v2rayNet.Destination, writeBack func([]byte, *net.UDPAddr) (int, error)) {
+func (t *Tun2ray) closePacketQueue(natKey string, queue *writeQueue) {
+	t.udpTableMu.Lock()
+	if current, loaded := t.udpTable[natKey]; loaded && current == queue {
+		delete(t.udpTable, natKey)
+		close(queue.closed)
+	}
+	t.udpTableMu.Unlock()
+
+	queue.senders.Wait()
+	for {
+		select {
+		case packet := <-queue.packets:
+			packet.data.Release()
+		default:
+			return
+		}
+	}
+}
+
+func (t *Tun2ray) newPacket(queue *writeQueue, source v2rayNet.Destination, destination v2rayNet.Destination, writeBack func([]byte, *net.UDPAddr) (int, error), initialUID *int32) {
 	natKey := source.NetAddr()
 
 	ib := &session.Inbound{
@@ -369,10 +450,7 @@ func (t *Tun2ray) newPacket(queue *writeQueue, source v2rayNet.Destination, dest
 
 	if isDns {
 		if destination.Port != 53 {
-			t.udpTableMu.Lock()
-			delete(t.udpTable, natKey)
-			t.udpTableMu.Unlock()
-			close(queue.closed)
+			t.closePacketQueue(natKey, queue)
 			return
 		}
 		ib.Tag = "dns-in"
@@ -382,25 +460,25 @@ func (t *Tun2ray) newPacket(queue *writeQueue, source v2rayNet.Destination, dest
 	ctx = session.ContextWithInbound(ctx, ib)
 	ctx = session.ContextWithID(ctx, session.NewID())
 
-	uid := int32(-1)
-	self := false
-	hasUID := false
-	uidDumper, _ := inbound.GetUidDumper()
-	if uidDumper != nil && (t.dumpUID || t.trafficStats) {
-		var err error
-		uid, err = uidDumper.DumpUid(unix.IPPROTO_UDP, source.Address.IP().String(), int32(source.Port), destination.Address.IP().String(), int32(destination.Port))
-		if err == nil {
-			self = int(uid) == os.Getuid()
-			if !self {
-				if packageName, _ := uidDumper.GetPackageName(int32(uid)); len(packageName) == 0 {
-					newError("[UDP (", uid, ")] ", source.NetAddr(), " ==> ", destination.NetAddr()).AtInfo().WriteToLog(errors.ExportIDToError(ctx))
-				} else {
-					newError("[UDP (", uid, "/", packageName, ")] ", source.NetAddr(), " ==> ", destination.NetAddr()).AtInfo().WriteToLog(errors.ExportIDToError(ctx))
-				}
+	var uid int32
+	if t.dumpUID || t.trafficStats || t.blockedUIDs != nil {
+		if initialUID != nil {
+			uid = *initialUID
+		} else {
+			uid, err = t.uidDumper.DumpUid(unix.IPPROTO_UDP, source.Address.IP().String(), int32(source.Port), destination.Address.IP().String(), int32(destination.Port))
+			if err != nil {
+				uid = -1
 			}
 		}
 		ib.UID = &uid
-		hasUID = true
+		packageName, _ := t.uidDumper.GetPackageName(uid)
+		if uid != t.selfUID {
+			if len(packageName) == 0 {
+				newError("[UDP (", uid, ")] ", source.NetAddr(), " ==> ", destination.NetAddr()).AtInfo().WriteToLog(errors.ExportIDToError(ctx))
+			} else {
+				newError("[UDP (", uid, "/", packageName, ")] ", source.NetAddr(), " ==> ", destination.NetAddr()).AtInfo().WriteToLog(errors.ExportIDToError(ctx))
+			}
+		}
 	}
 
 	if !isDns && (t.sniffing || t.fakedns) {
@@ -431,19 +509,22 @@ func (t *Tun2ray) newPacket(queue *writeQueue, source v2rayNet.Destination, dest
 	t.connectionsLock.Lock()
 	elem := t.connections.PushBack(cancel)
 	t.connectionsLock.Unlock()
+	defer func() {
+		cancel()
+		t.connectionsLock.Lock()
+		t.connections.Remove(elem)
+		t.connectionsLock.Unlock()
+	}()
 
 	conn, err := t.v2ray.dialUDP(ctx, destination, time.Second*300)
 	if err != nil {
 		newError(err).AtError().WriteToLog(errors.ExportIDToError(ctx))
-		t.udpTableMu.Lock()
-		delete(t.udpTable, natKey)
-		t.udpTableMu.Unlock()
-		close(queue.closed)
+		t.closePacketQueue(natKey, queue)
 		return
 	}
 
-	var stats *appStats
-	if hasUID && t.trafficStats && !self {
+	if t.trafficStats && uid != t.selfUID {
+		var stats *appStats
 		if iStats, exists := t.appStats.Load(uid); exists {
 			stats = iStats.(*appStats)
 		} else {
@@ -480,9 +561,6 @@ func (t *Tun2ray) newPacket(queue *writeQueue, source v2rayNet.Destination, dest
 		for {
 			select {
 			case <-queue.closed:
-				for packet := range queue.packets {
-					packet.data.Release()
-				}
 				return
 			case packet := <-queue.packets:
 				_, err := conn.WriteTo(packet.data.Bytes(), &net.UDPAddr{
@@ -517,13 +595,7 @@ func (t *Tun2ray) newPacket(queue *writeQueue, source v2rayNet.Destination, dest
 	}
 	buffer.Release()
 
-	t.udpTableMu.Lock()
-	delete(t.udpTable, natKey)
-	t.udpTableMu.Unlock()
-	close(queue.closed)
+	t.closePacketQueue(natKey, queue)
 
-	t.connectionsLock.Lock()
-	t.connections.Remove(elem)
-	t.connectionsLock.Unlock()
 	common.CloseIgnore(conn)
 }
