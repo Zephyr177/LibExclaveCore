@@ -66,8 +66,7 @@ type Tun2ray struct {
 	udpTableMu sync.Mutex
 	udpTable   map[string]*writeQueue
 
-	appStats  sync.Map
-	lockTable sync.Map
+	appStats sync.Map
 
 	connectionsLock sync.Mutex
 	connections     list.List
@@ -283,28 +282,11 @@ func (t *Tun2ray) NewConnection(source v2rayNet.Destination, destination v2rayNe
 	}
 
 	if t.trafficStats && uid != t.selfUID {
-		var stats *appStats
-		if iStats, exists := t.appStats.Load(uid); exists {
-			stats = iStats.(*appStats)
-		} else {
-			iCond, loaded := t.lockTable.LoadOrStore(uid, sync.NewCond(&sync.Mutex{}))
-			cond := iCond.(*sync.Cond)
-			if loaded {
-				cond.L.Lock()
-				cond.Wait()
-				iStats, exists = t.appStats.Load(uid)
-				if !exists {
-					panic("unexpected sync read failed")
-				}
-				stats = iStats.(*appStats)
-				cond.L.Unlock()
-			} else {
-				stats = &appStats{}
-				t.appStats.Store(uid, stats)
-				t.lockTable.Delete(uid)
-				cond.Broadcast()
-			}
+		iStats, exists := t.appStats.Load(uid)
+		if !exists {
+			iStats, _ = t.appStats.LoadOrStore(uid, &appStats{})
 		}
+		stats := iStats.(*appStats)
 		atomic.AddInt32(&stats.tcpConn, 1)
 		atomic.AddUint32(&stats.tcpConnTotal, 1)
 		atomic.StoreInt64(&stats.deactivateAt, 0)
@@ -363,7 +345,7 @@ type packet struct {
 }
 
 type writeQueue struct {
-	packets chan *packet
+	packets chan packet
 	closed  chan struct{}
 	senders sync.WaitGroup
 }
@@ -394,7 +376,7 @@ func (t *Tun2ray) NewPacket(source v2rayNet.Destination, destination v2rayNet.De
 	queue, loaded := t.udpTable[natKey]
 	if !loaded {
 		queue = &writeQueue{
-			packets: make(chan *packet, 16),
+			packets: make(chan packet, 16),
 			closed:  make(chan struct{}),
 		}
 		t.udpTable[natKey] = queue
@@ -406,7 +388,7 @@ func (t *Tun2ray) NewPacket(source v2rayNet.Destination, destination v2rayNet.De
 	select {
 	case <-queue.closed:
 		data.Release()
-	case queue.packets <- &packet{
+	case queue.packets <- packet{
 		data:        data,
 		destination: destination,
 	}:
@@ -526,28 +508,11 @@ func (t *Tun2ray) newPacket(queue *writeQueue, source v2rayNet.Destination, dest
 	}
 
 	if t.trafficStats && uid != t.selfUID {
-		var stats *appStats
-		if iStats, exists := t.appStats.Load(uid); exists {
-			stats = iStats.(*appStats)
-		} else {
-			iCond, loaded := t.lockTable.LoadOrStore(uid, sync.NewCond(&sync.Mutex{}))
-			cond := iCond.(*sync.Cond)
-			if loaded {
-				cond.L.Lock()
-				cond.Wait()
-				iStats, exists = t.appStats.Load(uid)
-				if !exists {
-					panic("unexpected sync read failed")
-				}
-				stats = iStats.(*appStats)
-				cond.L.Unlock()
-			} else {
-				stats = &appStats{}
-				t.appStats.Store(uid, stats)
-				t.lockTable.Delete(uid)
-				cond.Broadcast()
-			}
+		iStats, exists := t.appStats.Load(uid)
+		if !exists {
+			iStats, _ = t.appStats.LoadOrStore(uid, &appStats{})
 		}
+		stats := iStats.(*appStats)
 		atomic.AddInt32(&stats.udpConn, 1)
 		atomic.AddUint32(&stats.udpConnTotal, 1)
 		atomic.StoreInt64(&stats.deactivateAt, 0)
